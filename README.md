@@ -94,6 +94,52 @@ GUI 保存 Cookie 时会使用原子写入，并将 `.env` 文件权限收紧为
 
 当任务规模较大或网络不稳定时，可启用保守模式，使用更长的请求间隔。降低频率有助于稳定运行，但不能保证平台一定接受请求。
 
+## 请求间隔
+
+每次抓取请求的等待时间是**基础间隔 + 随机抖动**：
+
+```text
+等待秒数 = BASE + random(0, JITTER)
+```
+
+标准、快速、保守三种策略，以及浏览器接口，各自有一组环境变量。设置了 `*_INTERVAL_BASE` / `*_INTERVAL_JITTER` 时使用这组值；否则基础间隔取原来的 `*_DELAY_MIN`，抖动取 `*_DELAY_MAX - *_DELAY_MIN`。抖动设为 `0` 就是固定间隔。
+
+| 策略 | 基础间隔 | 抖动 |
+| --- | --- | --- |
+| 标准请求 | `REQUEST_INTERVAL_BASE` | `REQUEST_INTERVAL_JITTER` |
+| 快速请求 | `FAST_REQUEST_INTERVAL_BASE` | `FAST_REQUEST_INTERVAL_JITTER` |
+| 保守请求 | `CONSERVATIVE_REQUEST_INTERVAL_BASE` | `CONSERVATIVE_REQUEST_INTERVAL_JITTER` |
+| 标准浏览器 | `BROWSER_INTERVAL_BASE` | `BROWSER_INTERVAL_JITTER` |
+| 快速浏览器 | `FAST_BROWSER_INTERVAL_BASE` | `FAST_BROWSER_INTERVAL_JITTER` |
+| 保守浏览器 | `CONSERVATIVE_BROWSER_INTERVAL_BASE` | `CONSERVATIVE_BROWSER_INTERVAL_JITTER` |
+
+示例见 [`.env.example`](./.env.example)。这只是降低请求频率，不是绕过平台限制。
+
+## 遇到拦截时停止
+
+出现下面任一情况时，当前任务会立刻停止，并关闭已经打开的浏览器：
+
+- 验证码或安全验证；
+- 限流（包括 HTTP 429）；
+- 任意 HTTP 4xx 或 5xx，包括单条内容返回的 404；
+- 期望得到 JSON 时页面结构异常，或页面标题表明出错、不存在、系统繁忙。
+
+停止后不会换到另一个接口再试。问题抓取不再因为结果不完整或请求失败而从 API 改走浏览器接口、再改走页面滚动。用户详情不再在 403 之后改走页面抓取。传输层也不会自动重试 429 或 5xx。连接失败仍可能重试，那不属于页面拦截。
+
+停止原因和最后位置（例如页码、偏移、内容类型、条目 ID）会追加到 `output/scrape-stop.log`，也可用 `SCRAPE_STOP_LOG` 改路径。日志只记录原因、状态码和位置，不记录 Cookie 或响应正文。
+
+## 小批量试运行
+
+全量抓取之前，可以先抓少量数据确认请求状态：
+
+```bash
+venv/bin/python main.py question QUESTION_ID --trial
+venv/bin/python main.py user USER_TOKEN --trial --trial-limit 3
+venv/bin/python main.py hot-list --trial --limit 20
+```
+
+`--trial-limit` 默认读取 `TRIAL_BATCH_SIZE`（默认 5）。试运行成功只说明这次小请求状态正常，不会自动继续全量抓取。GUI 的问题、用户和快捷入口里也有「小批量试运行」勾选。
+
 ## 命令行用法
 
 先查看实时帮助：
@@ -109,6 +155,7 @@ venv/bin/python main.py question "https://www.zhihu.com/question/QUESTION_ID"
 venv/bin/python main.py user USER_TOKEN --mode text
 venv/bin/python main.py question QUESTION_ID --conservative
 venv/bin/python main.py question QUESTION_ID --profile fast
+venv/bin/python main.py question QUESTION_ID --trial
 venv/bin/python main.py hot-list --limit 20
 venv/bin/python main.py recommend --page 0 --per-page 10
 ```
@@ -182,6 +229,7 @@ make package
 
 ## 已知限制
 
+- 遇到验证码、安全验证、限流、HTTP 4xx/5xx 或页面异常时任务会停止，需要人工处理后再继续；
 - 知乎接口、风控策略和页面结构变化会导致功能失效；
 - 登录状态不能保证所有内容都有访问权限；
 - 大型归档需要较长时间、存储空间和人工抽查；

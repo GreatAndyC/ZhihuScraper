@@ -327,7 +327,7 @@ def _next_task_id() -> int:
         return _task_seq
 
 
-def _create_task(cmd: str, raw_arg: str, mode: str, raw_types: str, profile: str, html_variant: str, post_action: str, force: bool) -> dict:
+def _create_task(cmd: str, raw_arg: str, mode: str, raw_types: str, profile: str, html_variant: str, post_action: str, force: bool, trial: bool = False) -> dict:
     content_types = [item.strip() for item in raw_types.split(",") if item.strip()]
     normalized_arg = raw_arg
     if cmd == "question":
@@ -336,6 +336,8 @@ def _create_task(cmd: str, raw_arg: str, mode: str, raw_types: str, profile: str
         normalized_arg = normalize_user_input(raw_arg)
     label = _resolve_initial_task_label(cmd, normalized_arg, raw_arg)
     estimated_seconds = estimate_task_seconds(cmd, mode=mode, content_types=content_types, html_variant=html_variant)
+    if trial:
+        estimated_seconds = min(estimated_seconds, 45)
     return {
         "id": _next_task_id(),
         "cmd": cmd,
@@ -349,6 +351,7 @@ def _create_task(cmd: str, raw_arg: str, mode: str, raw_types: str, profile: str
         "html_variant": html_variant,
         "post_action": post_action or "none",
         "force": force,
+        "trial": bool(trial),
         "status": "pending",
         "submitted_at": time.time(),
         "started_at": None,
@@ -378,6 +381,7 @@ def _serialize_task(task: dict) -> dict:
         "profile": task["profile"],
         "html_variant": task["html_variant"],
         "force": task.get("force", False),
+        "trial": bool(task.get("trial", False)),
         "content_types": task.get("content_types", []),
         "status": task["status"],
         "submitted_at": task.get("submitted_at"),
@@ -448,13 +452,14 @@ def _task_signature(task: dict) -> tuple:
         task.get("profile"),
         task.get("html_variant"),
         bool(task.get("force")),
+        bool(task.get("trial")),
     )
 
 
-def _enqueue_tasks(cmd: str, raw_args: list[str], mode: str, raw_types: str, profile: str, html_variant: str, post_action: str, force: bool) -> list[dict]:
+def _enqueue_tasks(cmd: str, raw_args: list[str], mode: str, raw_types: str, profile: str, html_variant: str, post_action: str, force: bool, trial: bool = False) -> list[dict]:
     new_tasks = []
     for raw_arg in raw_args:
-        task = _create_task(cmd, raw_arg, mode, raw_types, profile, html_variant, post_action, force)
+        task = _create_task(cmd, raw_arg, mode, raw_types, profile, html_variant, post_action, force, trial)
         new_tasks.append(task)
     with _task_queue_lock:
         existing_signatures = {
@@ -697,6 +702,7 @@ def _execute_task(task: dict) -> tuple[bool, bool, str]:
     profile = task.get("profile", "standard")
     html_variant = task.get("html_variant", "dir")
     force = bool(task.get("force", False))
+    trial = bool(task.get("trial", False))
     conservative_mode = profile == "conservative"
     content_types = [item.strip() for item in raw_types.split(",") if item.strip()]
 
@@ -713,6 +719,7 @@ def _execute_task(task: dict) -> tuple[bool, bool, str]:
                 html_variant=html_variant,
                 profile=profile,
                 force=force,
+                trial=trial,
             )
         if cmd == "user":
             if task.get("raw_arg") and task["raw_arg"] != arg:
@@ -727,9 +734,10 @@ def _execute_task(task: dict) -> tuple[bool, bool, str]:
                 html_variant=html_variant,
                 profile=profile,
                 force=force,
+                trial=trial,
             )
         if cmd in {"hot-list", "recommend"}:
-            return _scrape_feed(cmd)
+            return _scrape_feed(cmd, trial=trial)
         return False, False, f"未知任务类型: {cmd}"
     except Exception as exc:
         import traceback
@@ -977,6 +985,7 @@ class GUIHandler(BaseHTTPRequestHandler):
             html_variant = qs.get("html_variant", ["dir"])[0]
             post_action = qs.get("post_action", ["none"])[0]
             force = qs.get("force", ["0"])[0] == "1"
+            trial = qs.get("trial", ["0"])[0] == "1"
 
             raw_args = [""] if cmd in {"hot-list", "recommend"} else _split_targets(arg)
             if cmd not in {"hot-list", "recommend"} and not raw_args:
@@ -986,7 +995,7 @@ class GUIHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"status": "error", "error": "请输入有效的 ID 或链接"}).encode("utf-8"))
                 return
 
-            queued = _enqueue_tasks(cmd, raw_args, mode, types, profile, html_variant, post_action, force)
+            queued = _enqueue_tasks(cmd, raw_args, mode, types, profile, html_variant, post_action, force, trial)
             for task in queued:
                 target = task.get("label") or task["raw_arg"] or task["arg"] or task["cmd"]
                 add_log(
@@ -994,6 +1003,7 @@ class GUIHandler(BaseHTTPRequestHandler):
                     f"#{task['id']} {task['cmd']} {target} "
                     f"[{task['mode']}] [{_profile_label(task['profile'])}] [{_html_variant_label(task['html_variant'])}]"
                     + (" [强制重抓]" if task.get("force") else "")
+                    + (" [试运行]" if task.get("trial") else "")
                 )
             _ensure_worker_running()
 
@@ -1103,7 +1113,9 @@ def _scrape_question(
     html_variant: str,
     profile: str,
     force: bool,
+    trial: bool = False,
 ) -> tuple[bool, bool, str]:
+    from scraper.guard import ScrapeStopped
     from scraper.question import QuestionScraper
     from storage import prepare_question_batch_dir, save_question_batch, save_question
     from renderers import render_question_html
@@ -1128,6 +1140,8 @@ def _scrape_question(
     add_log(f"✓ 抓取节奏: {_profile_label(profile)}")
     add_log(f"✓ HTML 导出: {_html_variant_label(html_variant)}")
     add_log(f"✓ 本地去重: {'强制重抓' if force else '检测到本地已有内容则复用/跳过'}")
+    if trial:
+        add_log("✓ 小批量试运行：只抓取少量回答以确认请求状态，不会继续全量抓取")
 
     if not force:
         existing_json = find_existing_question_json(question_id)
@@ -1169,6 +1183,7 @@ def _scrape_question(
             wait_if_paused=_wait_if_paused,
             batch_callback=save_question_batch,
             content_mode=content_mode,
+            trial=trial,
         )
         if not q:
             if _stop_event.is_set():
@@ -1199,8 +1214,15 @@ def _scrape_question(
         add_log(f"✓ 浏览页: {_output_web_path(html_path)}")
         add_log(f"✓ 浏览页文件: {html_path}")
         add_log(f"✓ 完成！共爬取 {len(q.answers)} 条回答")
+        if trial:
+            add_log("✓ 试运行通过：请求状态正常。确认后再发起不勾选试运行的全量任务。")
         return True, False, ""
 
+    except ScrapeStopped as exc:
+        add_log(f"✗ 已停止抓取：{exc}")
+        if exc.log_path:
+            add_log(f"✗ 停止记录：{exc.log_path}")
+        return False, False, str(exc)
     except Exception as e:
         add_log(f"✗ 错误: {e}")
         import traceback
@@ -1226,7 +1248,9 @@ def _scrape_user(
     html_variant: str,
     profile: str,
     force: bool,
+    trial: bool = False,
 ) -> tuple[bool, bool, str]:
+    from scraper.guard import ScrapeStopped
     from scraper.user import UserScraper
     from storage import save_user
     from renderers import render_user_html
@@ -1251,7 +1275,9 @@ def _scrape_user(
     add_log(f"✓ 抓取节奏: {_profile_label(profile)}")
     add_log(f"✓ HTML 导出: {_html_variant_label(html_variant)}")
     add_log(f"✓ 本地去重: {'强制重抓' if force else '检测到本地已有内容则复用/跳过'}")
-    if content_mode == "full":
+    if trial:
+        add_log("✓ 小批量试运行：每种内容只抓少量条目以确认请求状态，不会继续全量抓取")
+    elif content_mode == "full":
         add_log("✓ 用户主页抓取分两步：先抓内容列表，再补正文详情；完整模式下可能持续较久")
 
     if not force:
@@ -1311,6 +1337,7 @@ def _scrape_user(
             wait_if_paused=_wait_if_paused,
             content_mode=content_mode,
             content_types=content_types,
+            trial=trial,
         )
         if not u:
             if _stop_event.is_set():
@@ -1348,8 +1375,15 @@ def _scrape_user(
         add_log(f"✓ 浏览页: {_output_web_path(html_path)}")
         add_log(f"✓ 浏览页文件: {html_path}")
         add_log(f"✓ 完成！")
+        if trial:
+            add_log("✓ 试运行通过：请求状态正常。确认后再发起不勾选试运行的全量任务。")
         return True, False, ""
 
+    except ScrapeStopped as exc:
+        add_log(f"✗ 已停止抓取：{exc}")
+        if exc.log_path:
+            add_log(f"✗ 停止记录：{exc.log_path}")
+        return False, False, str(exc)
     except Exception as e:
         add_log(f"✗ 错误: {e}")
         import traceback
@@ -1365,28 +1399,45 @@ def _scrape_user(
         scraper_logger.handlers = orig_handlers
 
 
-def _scrape_feed(cmd: str) -> tuple[bool, bool, str]:
+def _scrape_feed(cmd: str, trial: bool = False) -> tuple[bool, bool, str]:
     from scraper import FeedScraper
+    from scraper.guard import ScrapeStopped
     from storage import JSONStorage
 
+    scraper = None
     try:
         add_log("✓ 正在连接知乎...")
+        if trial:
+            add_log("✓ 小批量试运行：只抓取少量条目以确认请求状态")
         scraper = FeedScraper()
         if cmd == "hot-list":
-            items = scraper.fetch_hot_list(limit=30)
+            items = scraper.fetch_hot_list(limit=30, trial=trial)
             path = os.path.join(OUTPUT_DIR, "hot-list.json")
         else:
-            items = scraper.fetch_recommend(page=0, per_page=20)
+            items = scraper.fetch_recommend(page=0, per_page=20, trial=trial)
             path = os.path.join(OUTPUT_DIR, "recommend.json")
         add_log(f"✓ 获取成功，共 {len(items)} 条")
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         JSONStorage().save(items, path)
         add_log(f"✓ 已保存至: {path}")
         add_log("✓ 完成！")
+        if trial:
+            add_log("✓ 试运行通过：请求状态正常。确认后再发起不勾选试运行的全量任务。")
         return True, False, ""
+    except ScrapeStopped as exc:
+        add_log(f"✗ 已停止抓取：{exc}")
+        if exc.log_path:
+            add_log(f"✗ 停止记录：{exc.log_path}")
+        return False, False, str(exc)
     except Exception as exc:
         add_log(f"✗ 错误: {exc}")
         return False, False, str(exc)
+    finally:
+        try:
+            if scraper:
+                scraper.close()
+        except Exception:
+            pass
 
 
 HTML = """<!DOCTYPE html>
@@ -2010,6 +2061,7 @@ https://www.zhihu.com/question/2009611085918013365/answer/123456789"></textarea>
             </div>
             <div class="checks">
               <label><input type="checkbox" id="q-force" /> 忽略本地已存在内容，强制重新抓取</label>
+              <label><input type="checkbox" id="q-trial" /> 小批量试运行（先抓少量数据确认请求状态，不继续全量）</label>
             </div>
             <div class="actions">
           <button type="button" class="btn btn-primary" id="btn-enqueue-question">加入队列</button>
@@ -2068,6 +2120,7 @@ ming--li"></textarea>
             </div>
             <div class="checks">
               <label><input type="checkbox" id="u-force" /> 忽略本地已存在内容，强制重新抓取</label>
+              <label><input type="checkbox" id="u-trial" /> 小批量试运行（先抓少量数据确认请求状态，不继续全量）</label>
             </div>
             <div class="actions">
           <button type="button" class="btn btn-primary" id="btn-enqueue-user">加入队列</button>
@@ -2077,6 +2130,9 @@ ming--li"></textarea>
         </div>
 
         <div id="p-quick" class="panel">
+          <div class="checks" style="margin-bottom: 14px;">
+            <label><input type="checkbox" id="quick-trial" /> 小批量试运行（先抓少量数据确认请求状态，不继续全量）</label>
+          </div>
           <div class="quick-grid">
             <button type="button" class="quick-btn" id="btn-quick-hot">
               <strong>热榜</strong>
@@ -2309,7 +2365,7 @@ ming--li"></textarea>
     await runAuthAction('/auth/clear');
   }
 
-  async function enqueue(cmd, arg, mode='full', types='', profile='standard', htmlVariant='dir', postAction='none', force=false) {
+  async function enqueue(cmd, arg, mode='full', types='', profile='standard', htmlVariant='dir', postAction='none', force=false, trial=false) {
     if (!['hot-list', 'recommend'].includes(cmd) && !arg.trim()) {
       appendLog('⚠ 请输入有效的 ID 或链接', 'warn');
       return;
@@ -2324,6 +2380,7 @@ ming--li"></textarea>
         html_variant: htmlVariant,
         post_action: postAction,
         force: force ? '1' : '0',
+        trial: trial ? '1' : '0',
       });
       const response = await fetch('/scrape?' + params.toString(), { method: 'POST' });
       const payload = await response.json();
@@ -2345,6 +2402,7 @@ ming--li"></textarea>
       document.getElementById('q-html-variant').value,
       document.getElementById('q-post-action').value,
       document.getElementById('q-force').checked,
+      document.getElementById('q-trial').checked,
     );
   }
 
@@ -2363,11 +2421,13 @@ ming--li"></textarea>
       document.getElementById('u-html-variant').value,
       document.getElementById('u-post-action').value,
       document.getElementById('u-force').checked,
+      document.getElementById('u-trial').checked,
     );
   }
 
   function enqueueQuick(cmd) {
-    enqueue(cmd, '', 'text', '', 'standard', 'dir', 'none');
+    const trialNode = document.getElementById('quick-trial');
+    enqueue(cmd, '', 'text', '', 'standard', 'dir', 'none', false, !!(trialNode && trialNode.checked));
   }
 
   async function togglePause() {
@@ -2488,6 +2548,7 @@ ming--li"></textarea>
             <span>模式：${escapeHtml(task.mode)}</span>
             <span>策略：${escapeHtml(task.profile)}</span>
             <span>HTML：${escapeHtml(task.html_variant)}</span>
+            ${task.trial ? '<span>试运行</span>' : ''}
             <span>${task.status === 'pending' ? '初始预估' : '初始预估耗时'}：${escapeHtml(task.estimated_duration_text)}</span>
             ${timeMeta}
           </div>

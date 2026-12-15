@@ -1,52 +1,66 @@
 from pathlib import Path
 
 from gui import _is_within_directory, _output_web_path
-from scraper.base import (
-    BROWSER_DELAY_MAX,
-    BROWSER_DELAY_MIN,
-    FAST_BROWSER_DELAY_MAX,
-    FAST_BROWSER_DELAY_MIN,
-    FAST_REQUEST_DELAY_MAX,
-    FAST_REQUEST_DELAY_MIN,
-    BaseScraper,
-)
+from scraper.base import BaseScraper
 
 
-def test_fast_scraper_profile_uses_fast_request_and_browser_delays(monkeypatch):
-    random_calls = []
+def _clear_interval_overrides(monkeypatch):
+    for name in (
+        "REQUEST_INTERVAL_BASE",
+        "REQUEST_INTERVAL_JITTER",
+        "FAST_REQUEST_INTERVAL_BASE",
+        "FAST_REQUEST_INTERVAL_JITTER",
+        "CONSERVATIVE_REQUEST_INTERVAL_BASE",
+        "CONSERVATIVE_REQUEST_INTERVAL_JITTER",
+        "BROWSER_INTERVAL_BASE",
+        "BROWSER_INTERVAL_JITTER",
+        "FAST_BROWSER_INTERVAL_BASE",
+        "FAST_BROWSER_INTERVAL_JITTER",
+        "CONSERVATIVE_BROWSER_INTERVAL_BASE",
+        "CONSERVATIVE_BROWSER_INTERVAL_JITTER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_fast_scraper_profile_uses_fast_base_plus_jitter(monkeypatch):
+    _clear_interval_overrides(monkeypatch)
+    monkeypatch.setenv("FAST_REQUEST_DELAY_MIN", "0.5")
+    monkeypatch.setenv("FAST_REQUEST_DELAY_MAX", "1.0")
+    monkeypatch.setenv("FAST_BROWSER_DELAY_MIN", "0.2")
+    monkeypatch.setenv("FAST_BROWSER_DELAY_MAX", "0.4")
+    sampled = []
 
     monkeypatch.setattr(
-        "scraper.base.random.uniform",
-        lambda low, high: random_calls.append((low, high)) or 0,
+        "scraper.guard.random.uniform",
+        lambda low, high: sampled.append((low, high)) or 0,
     )
-    monkeypatch.setattr("scraper.base.time.sleep", lambda _delay: None)
+    slept = []
+    monkeypatch.setattr("scraper.base.time.sleep", slept.append)
 
     scraper = BaseScraper(cookie="", fast_mode=True)
     scraper._delay()
     scraper._browser_delay()
 
-    assert random_calls == [
-        (FAST_REQUEST_DELAY_MIN, FAST_REQUEST_DELAY_MAX),
-        (FAST_BROWSER_DELAY_MIN, FAST_BROWSER_DELAY_MAX),
-    ]
-    assert (BROWSER_DELAY_MIN, BROWSER_DELAY_MAX) not in random_calls
+    assert sampled == [(0.0, 0.5), (0.0, 0.2)]
+    assert slept == [0.5, 0.2]
 
 
 def test_conservative_profile_takes_precedence_over_fast(monkeypatch):
-    random_calls = []
-    monkeypatch.setattr(
-        "scraper.base.random.uniform",
-        lambda low, high: random_calls.append((low, high)) or 0,
-    )
-    monkeypatch.setattr("scraper.base.time.sleep", lambda _delay: None)
+    _clear_interval_overrides(monkeypatch)
+    monkeypatch.setenv("CONSERVATIVE_REQUEST_DELAY_MIN", "2.0")
+    monkeypatch.setenv("CONSERVATIVE_REQUEST_DELAY_MAX", "4.0")
+    monkeypatch.setenv("CONSERVATIVE_BROWSER_DELAY_MIN", "1.2")
+    monkeypatch.setenv("CONSERVATIVE_BROWSER_DELAY_MAX", "2.4")
+    monkeypatch.setattr("scraper.guard.random.uniform", lambda low, high: 0)
+    slept = []
+    monkeypatch.setattr("scraper.base.time.sleep", slept.append)
 
     scraper = BaseScraper(cookie="", conservative_mode=True, fast_mode=True)
     scraper._delay()
     scraper._browser_delay()
 
     assert scraper.fast_mode is False
-    assert random_calls[0] != (FAST_REQUEST_DELAY_MIN, FAST_REQUEST_DELAY_MAX)
-    assert random_calls[1] != (FAST_BROWSER_DELAY_MIN, FAST_BROWSER_DELAY_MAX)
+    assert slept == [2.0, 1.2]
 
 
 def test_gui_path_boundary_rejects_sibling_prefix(tmp_path):

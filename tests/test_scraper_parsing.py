@@ -1,3 +1,6 @@
+import pytest
+
+from scraper.guard import ScrapeStopped
 from scraper.question import QuestionScraper
 from scraper.user import UserScraper
 from models import Activity
@@ -191,77 +194,63 @@ def test_extract_pin_reference_from_page_falls_back_to_html_url():
     assert reference["kind"] == "转发链接"
 
 
-def test_user_enrichment_switches_to_page_fallback_after_repeated_403(monkeypatch):
-    scraper = UserScraper(cookie="")
+def test_user_enrichment_stops_on_first_403_without_page_fallback(monkeypatch, tmp_path):
+    scraper = UserScraper(cookie="z_c0=secret-cookie", stop_log_path=str(tmp_path / "stop.log"))
     activities = [
         Activity(id="a1", type="answer", title="Q1", target_id="q1"),
         Activity(id="a2", type="answer", title="Q2", target_id="q2"),
         Activity(id="a3", type="answer", title="Q3", target_id="q3"),
         Activity(id="a4", type="answer", title="Q4", target_id="q4"),
     ]
-    statuses = [403, 403, 403]
     api_calls = []
     page_calls = []
 
     def fake_browser_fetch_json(page, path, params=None):
         api_calls.append(path)
-        status = statuses.pop(0)
-        return {"status": status, "data": None, "text": ""}
+        return {"status": 403, "data": None, "text": "forbidden"}
 
     def fake_answer_fallback(page, activity):
         page_calls.append(activity.id)
-        return Activity(
-            id=activity.id,
-            type=activity.type,
-            title=activity.title,
-            target_id=activity.target_id,
-            excerpt="fallback",
-            content_html=f"<p>{activity.id}</p>",
-        )
+        return activity
 
     monkeypatch.setattr(scraper, "_browser_fetch_json", fake_browser_fetch_json)
     monkeypatch.setattr(scraper, "_fetch_answer_detail_from_page", fake_answer_fallback)
 
-    enriched = scraper._enrich_activities(page=None, activities=activities, can_continue=lambda: True)
+    with pytest.raises(ScrapeStopped) as exc:
+        scraper._enrich_activities(page=None, activities=activities, can_continue=lambda: True)
 
-    assert len(enriched) == 4
-    assert len(api_calls) == 3
-    assert page_calls == ["a1", "a2", "a3", "a4"]
+    assert exc.value.reason == "http_client_error"
+    assert exc.value.position["item_id"] == "a1"
+    assert exc.value.position["content_type"] == "answer"
+    assert api_calls == ["/api/v4/answers/a1"]
+    assert page_calls == []
+    assert "secret-cookie" not in (tmp_path / "stop.log").read_text(encoding="utf-8")
 
 
-def test_user_article_enrichment_switches_to_page_fallback_after_repeated_403_404(monkeypatch):
-    scraper = UserScraper(cookie="")
+def test_user_article_enrichment_stops_on_404_without_page_fallback(monkeypatch, tmp_path):
+    scraper = UserScraper(cookie="", stop_log_path=str(tmp_path / "stop.log"))
     activities = [
         Activity(id="p1", type="article", title="A1", target_id="p1"),
         Activity(id="p2", type="article", title="A2", target_id="p2"),
-        Activity(id="p3", type="article", title="A3", target_id="p3"),
-        Activity(id="p4", type="article", title="A4", target_id="p4"),
     ]
-    statuses = [403, 404]
     api_calls = []
     page_calls = []
 
     def fake_browser_fetch_json(page, path, params=None):
         api_calls.append(path)
-        status = statuses.pop(0)
-        return {"status": status, "data": None, "text": ""}
+        return {"status": 404, "data": None, "text": "missing"}
 
     def fake_article_fallback(page, activity):
         page_calls.append(activity.id)
-        return Activity(
-            id=activity.id,
-            type=activity.type,
-            title=activity.title,
-            target_id=activity.target_id,
-            excerpt="fallback",
-            content_html=f"<p>{activity.id}</p>",
-        )
+        return activity
 
     monkeypatch.setattr(scraper, "_browser_fetch_json", fake_browser_fetch_json)
     monkeypatch.setattr(scraper, "_fetch_article_detail_from_page", fake_article_fallback)
 
-    enriched = scraper._enrich_activities(page=None, activities=activities, can_continue=lambda: True)
+    with pytest.raises(ScrapeStopped) as exc:
+        scraper._enrich_activities(page=None, activities=activities, can_continue=lambda: True)
 
-    assert len(enriched) == 4
-    assert len(api_calls) == 2
-    assert page_calls == ["p1", "p2", "p3", "p4"]
+    assert exc.value.reason == "http_client_error"
+    assert exc.value.status_code == 404
+    assert api_calls == ["/api/v4/articles/p1"]
+    assert page_calls == []

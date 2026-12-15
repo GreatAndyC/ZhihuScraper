@@ -9,6 +9,7 @@ from typing import Callable, Optional
 
 from config import QUESTION_BATCH_SIZE, REQUEST_DELAY_MAX, REQUEST_DELAY_MIN
 from .base import BaseScraper
+from .guard import ScrapeStopped
 from models import Question, Answer, Author
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,11 @@ class QuestionScraper(BaseScraper):
         wait_if_paused: Optional[Callable[[], bool]] = None,
         batch_callback: Optional[Callable[[dict], Optional[str]]] = None,
         content_mode: str = "full",
+        trial: bool = False,
+        trial_limit: Optional[int] = None,
     ) -> Optional[Question]:
+        """抓取问题。失败时停在 API，不切换浏览器接口或页面滚动。"""
+
         def can_continue() -> bool:
             if should_stop and should_stop():
                 return False
@@ -36,57 +41,48 @@ class QuestionScraper(BaseScraper):
                 return False
             return True
 
+        resolved_limit = self.resolve_trial_limit(trial, trial_limit) if trial else 0
         logger.info(f"开始抓取问题 {question_id}")
-        question = self._fetch_question_via_api(question_id, can_continue, batch_callback, content_mode)
-        if question is not None and (question.answer_count == 0 or len(question.answers) >= question.answer_count):
-            logger.info(
-                f"问题 {question_id} API 抓取完成: 标题={question.title!r}, 回答={len(question.answers)}, 声明总数={question.answer_count}"
-            )
-            return question
-
-        if question is not None:
-            logger.warning(
-                f"问题 {question_id} API 未抓全: 当前 {len(question.answers)} 条, 声明总数 {question.answer_count} 条"
-            )
-
-        if content_mode == "fast":
-            logger.warning(f"问题 {question_id} 快速模式尝试浏览器接口补抓，不再启用页面 DOM 兜底")
-            question = self._fetch_question_via_playwright_api(
+        if trial:
+            logger.info(f"小批量试运行：最多抓取 {resolved_limit} 条回答，只确认请求状态，不继续全量抓取")
+        self.note_position(
+            scraper="question",
+            interface="api",
+            question_id=question_id,
+            content_type="question",
+            page=0,
+            offset=0,
+        )
+        try:
+            question = self._fetch_question_via_api(
                 question_id,
                 can_continue,
                 batch_callback,
                 content_mode,
-                existing_question=question,
+                trial=trial,
+                trial_limit=resolved_limit,
             )
-            return question
+        except ScrapeStopped:
+            self.close()
+            raise
 
-        logger.warning(f"问题 {question_id} 切换到 Playwright 浏览器接口抓取")
-        question = self._fetch_question_via_playwright_api(
-            question_id,
-            can_continue,
-            batch_callback,
-            content_mode,
-            existing_question=question,
-        )
-        if question is not None and (question.answer_count == 0 or len(question.answers) >= question.answer_count):
+        if question is None:
+            return None
+        if trial:
             logger.info(
-                f"问题 {question_id} 浏览器接口抓取完成: 标题={question.title!r}, 回答={len(question.answers)}, 声明总数={question.answer_count}"
+                f"试运行完成: 标题={question.title!r}, 回答={len(question.answers)}，请求状态正常"
             )
             return question
-
-        if question is not None:
+        if question.answer_count and len(question.answers) < question.answer_count:
             logger.warning(
-                f"问题 {question_id} 浏览器接口仍未抓全: 当前 {len(question.answers)} 条, 声明总数 {question.answer_count} 条"
+                f"问题 {question_id} API 未抓全: 当前 {len(question.answers)} 条, 声明总数 {question.answer_count} 条。"
+                "已停在当前接口，不会切换到浏览器接口或页面滚动。"
             )
-
-        logger.warning(f"问题 {question_id} 最后回退到 Playwright 页面 DOM 抓取")
-        return self._fetch_question_via_playwright(
-            question_id,
-            can_continue,
-            batch_callback,
-            content_mode,
-            existing_question=question,
+            return question
+        logger.info(
+            f"问题 {question_id} API 抓取完成: 标题={question.title!r}, 回答={len(question.answers)}, 声明总数={question.answer_count}"
         )
+        return question
 
     def _fetch_question_via_api(
         self,
@@ -94,6 +90,8 @@ class QuestionScraper(BaseScraper):
         can_continue: Callable[[], bool],
         batch_callback: Optional[Callable[[dict], Optional[str]]],
         content_mode: str,
+        trial: bool = False,
+        trial_limit: int = 0,
     ) -> Optional[Question]:
         if not can_continue():
             return None
@@ -103,16 +101,26 @@ class QuestionScraper(BaseScraper):
             "include": "title,detail,excerpt,answer_count,comment_count,follower_count,created,updated_time",
         }
         logger.info(f"请求问题详情: question_id={question_id}")
+        self.note_position(
+            scraper="question",
+            interface="api",
+            question_id=question_id,
+            content_type="question",
+            page=0,
+            offset=0,
+        )
         detail_resp = self.get(detail_url, params=detail_params, timeout=30)
-        if detail_resp.status_code != 200:
-            logger.warning(f"问题详情请求失败: status={detail_resp.status_code}")
-            return None
+        self.ensure_http_ok(detail_resp, self.position, expect_json=True)
 
         detail = detail_resp.json()
         title = (detail.get("title") or "").strip()
         if not title:
-            logger.warning("问题详情响应中没有 title")
-            return None
+            self.stop(
+                "page_anomaly",
+                self.position,
+                status_code=detail_resp.status_code,
+                message="问题详情响应缺少标题，已停止抓取，不会切换其他接口",
+            )
 
         total_hint = int(detail.get("answer_count") or 0)
         question_meta = {
@@ -182,10 +190,21 @@ class QuestionScraper(BaseScraper):
 
             page_index += 1
             logger.info(f"请求回答分页: page={page_index}, url={next_url}")
-            resp = self.get(next_url, params=next_params, timeout=30)
-            if resp.status_code != 200:
-                logger.warning(f"回答分页请求失败: page={page_index}, status={resp.status_code}")
-                break
+            self.note_position(
+                scraper="question",
+                interface="api",
+                question_id=question_id,
+                content_type="answer",
+                page=page_index,
+                offset=current_offset,
+                item_id=answers[-1].id if answers else "",
+            )
+            try:
+                resp = self.get(next_url, params=next_params, timeout=30)
+                self.ensure_http_ok(resp, self.position, expect_json=True)
+            except ScrapeStopped:
+                flush_pending(force=True)
+                raise
 
             payload = resp.json()
             items = payload.get("data", [])
@@ -194,7 +213,11 @@ class QuestionScraper(BaseScraper):
                 break
 
             new_count = 0
+            reached_trial_limit = False
             for item in items:
+                if trial and trial_limit and len(answers) >= trial_limit:
+                    reached_trial_limit = True
+                    break
                 answer_id = str(item.get("id", ""))
                 if not answer_id or answer_id in seen_ids:
                     continue
@@ -212,6 +235,9 @@ class QuestionScraper(BaseScraper):
                 page_index=page_index,
                 new_count=new_count,
             )
+            if reached_trial_limit or (trial and trial_limit and len(answers) >= trial_limit):
+                logger.info(f"小批量试运行已抓取 {len(answers)} 条回答，停止继续分页")
+                break
 
             paging = payload.get("paging") or {}
             if paging.get("is_end"):
