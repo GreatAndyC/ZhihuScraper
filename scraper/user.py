@@ -19,12 +19,6 @@ class UserScraper(BaseScraper):
     MEMBER_API = "https://www.zhihu.com/api/v4/members/{user_id}"
     CONTENT_PAGE_SIZE = 20
     SUPPORTED_TYPES = ("answer", "article", "pin")
-    DETAIL_403_FUSE_THRESHOLD = 3
-    DETAIL_API_FUSE_POLICIES = {
-        "answer": {"threshold": 3, "statuses": {403}, "status_text": "403"},
-        "article": {"threshold": 2, "statuses": {403, 404}, "status_text": "403/404"},
-        "pin": {"threshold": 2, "statuses": {403, 404}, "status_text": "403/404"},
-    }
 
     def fetch_all(
         self,
@@ -33,6 +27,8 @@ class UserScraper(BaseScraper):
         wait_if_paused: Optional[Callable[[], bool]] = None,
         content_mode: str = "full",
         content_types: Optional[list[str]] = None,
+        trial: bool = False,
+        trial_limit: Optional[int] = None,
     ) -> Optional[User]:
         from playwright.sync_api import sync_playwright
 
@@ -46,9 +42,14 @@ class UserScraper(BaseScraper):
         selected_types = [t for t in (content_types or ["answer"]) if t in self.SUPPORTED_TYPES]
         if not selected_types:
             selected_types = ["answer"]
+        resolved_limit = self.resolve_trial_limit(trial, trial_limit) if trial else 0
 
         logger.info(f"开始抓取用户 {user_id}")
         logger.info(f"用户内容类型: {', '.join(selected_types)}")
+        if trial:
+            logger.info(
+                f"小批量试运行：每种内容最多抓取 {resolved_limit} 条，完整模式只校验一条详情，不继续全量抓取"
+            )
 
         cookies = self._cookie_dicts()
 
@@ -66,8 +67,17 @@ class UserScraper(BaseScraper):
                     return None
                 logger.info("开始打开用户主页，获取资料和总数信息")
                 self._browser_delay()
-                page.goto(f"https://www.zhihu.com/people/{user_id}", timeout=30000)
+                self.note_position(
+                    scraper="user",
+                    interface="browser-api",
+                    user_id=user_id,
+                    content_type="profile",
+                    page=0,
+                    offset=0,
+                )
+                navigation = page.goto(f"https://www.zhihu.com/people/{user_id}", timeout=30000)
                 page.wait_for_timeout(2500)
+                self.ensure_page(navigation, page, self.position)
 
                 profile = self._fetch_profile(page, user_id)
                 if not profile:
@@ -88,6 +98,8 @@ class UserScraper(BaseScraper):
                             content_type=content_type,
                             content_mode=content_mode,
                             can_continue=can_continue,
+                            trial=trial,
+                            trial_limit=resolved_limit,
                         )
                     )
 
@@ -98,6 +110,7 @@ class UserScraper(BaseScraper):
                         page=page,
                         activities=activities,
                         can_continue=can_continue,
+                        trial=trial,
                     )
 
                 activities.sort(
@@ -127,26 +140,30 @@ class UserScraper(BaseScraper):
             "name,headline,avatar_url,follower_count,following_count,"
             "answer_count,articles_count,pins_count"
         )
-        result = self._browser_fetch_json(page, f"/api/v4/members/{user_id}", {"include": include})
-        if result and result["status"] == 200 and result["data"]:
-            logger.info("用户资料获取成功")
-            return result["data"]
-
-        logger.warning("用户资料接口失败，尝试从页面提取基础资料")
-        profile = {"id": user_id, "name": user_id, "headline": "", "avatar_url": ""}
-        try:
-            profile["name"] = page.locator(".ProfileHeader-name").first.text_content(timeout=5000).strip()
-        except Exception:
-            pass
-        try:
-            profile["headline"] = page.locator(".ProfileHeader-headline").first.text_content(timeout=3000).strip()
-        except Exception:
-            pass
-        try:
-            profile["avatar_url"] = page.locator(".Avatar").first.get_attribute("src", timeout=3000) or ""
-        except Exception:
-            pass
-        return profile
+        result = self.read_browser_json(
+            self._browser_fetch_json,
+            page,
+            f"/api/v4/members/{user_id}",
+            {"include": include},
+            {
+                "scraper": "user",
+                "interface": "browser-api",
+                "user_id": user_id,
+                "content_type": "profile",
+                "page": 0,
+                "offset": 0,
+            },
+        )
+        data = result.get("data") or {}
+        if not any(data.get(key) for key in ("name", "url_token", "id")):
+            self.stop(
+                "page_anomaly",
+                self.position,
+                status_code=result.get("status"),
+                message="用户资料响应缺少可用字段，已停止抓取，不会改从页面提取",
+            )
+        logger.info("用户资料获取成功")
+        return data
 
     def _fetch_content_type(
         self,
@@ -155,6 +172,8 @@ class UserScraper(BaseScraper):
         content_type: str,
         content_mode: str,
         can_continue: Callable[[], bool],
+        trial: bool = False,
+        trial_limit: int = 0,
     ) -> list[Activity]:
         endpoint = self._content_endpoint(user_id, content_type)
         include = self._content_include(content_type)
@@ -179,17 +198,21 @@ class UserScraper(BaseScraper):
             logger.info(
                 f"请求用户{self._type_label(content_type)}分页: page={page_index}, offset={offset}, limit={next_params.get('limit', self.CONTENT_PAGE_SIZE)}"
             )
-            result = self._browser_fetch_json(
+            result = self.read_browser_json(
+                self._browser_fetch_json,
                 page,
                 next_path,
                 next_params,
+                {
+                    "scraper": "user",
+                    "interface": "browser-api",
+                    "user_id": user_id,
+                    "content_type": content_type,
+                    "page": page_index,
+                    "offset": offset,
+                    "item_id": items_out[-1].id if items_out else "",
+                },
             )
-            if not result or result["status"] != 200:
-                logger.warning(
-                    f"用户{self._type_label(content_type)}分页失败: "
-                    + ("无响应" if not result else f"status={result['status']}, offset={offset}")
-                )
-                break
 
             payload = result["data"] or {}
             data = payload.get("data", [])
@@ -207,6 +230,8 @@ class UserScraper(BaseScraper):
 
             new_count = 0
             for item in data:
+                if trial and trial_limit and len(items_out) >= trial_limit:
+                    break
                 activity = self._parse_activity(content_type, item, content_mode)
                 if not activity or activity.id in seen_ids:
                     continue
@@ -222,6 +247,11 @@ class UserScraper(BaseScraper):
                 page_index=page_index,
                 new_count=new_count,
             )
+            if trial:
+                logger.info(
+                    f"小批量试运行已抓取用户{self._type_label(content_type)} {len(items_out)} 条，停止继续分页"
+                )
+                break
 
             if paging.get("is_end"):
                 logger.info(f"用户{self._type_label(content_type)}分页 is_end=true，结束")
@@ -287,47 +317,33 @@ class UserScraper(BaseScraper):
 
         return None
 
-    def _enrich_activities(self, page, activities: list[Activity], can_continue: Callable[[], bool]) -> list[Activity]:
+    def _enrich_activities(
+        self,
+        page,
+        activities: list[Activity],
+        can_continue: Callable[[], bool],
+        trial: bool = False,
+    ) -> list[Activity]:
         enriched: list[Activity] = []
         start_time = time.monotonic()
         total = len(activities)
         success_count = 0
-        detail_policy = {
-            kind: {"consecutive_failures": 0, "bypass_api": False}
-            for kind in self.SUPPORTED_TYPES
-        }
+        detail_checked = False
 
         for index, activity in enumerate(activities, start=1):
             if not can_continue():
                 return enriched
 
+            if trial and detail_checked:
+                enriched.append(activity)
+                continue
+
             if index == 1 or index % 10 == 0:
                 logger.info(
                     f"补全正文详情: index={index}/{total}, type={activity.type}, id={activity.id}"
                 )
-            policy = detail_policy.setdefault(activity.type, {"consecutive_403": 0, "bypass_api": False})
-            detail, api_status = self._fetch_activity_detail(
-                page,
-                activity,
-                bypass_api=bool(policy.get("bypass_api")),
-            )
-            fuse_policy = self.DETAIL_API_FUSE_POLICIES.get(
-                activity.type,
-                {"threshold": self.DETAIL_403_FUSE_THRESHOLD, "statuses": {403}, "status_text": "403"},
-            )
-            if api_status in fuse_policy["statuses"]:
-                policy["consecutive_failures"] = int(policy.get("consecutive_failures", 0)) + 1
-                if (
-                    not policy.get("bypass_api")
-                    and policy["consecutive_failures"] >= int(fuse_policy["threshold"])
-                ):
-                    policy["bypass_api"] = True
-                    logger.warning(
-                        f"{self._type_label(activity.type)}详情接口连续 {policy['consecutive_failures']} 次返回 "
-                        f"{fuse_policy['status_text']}，后续同类型内容将直接走页面兜底，避免重复请求无效接口"
-                    )
-            elif api_status is not None:
-                policy["consecutive_failures"] = 0
+            detail = self._fetch_activity_detail(page, activity)
+            detail_checked = True
             if detail:
                 activity = detail
             if activity.content_html:
@@ -342,25 +358,31 @@ class UserScraper(BaseScraper):
                     activity=activity,
                 )
 
-        logger.info(f"✓ 正文补全完成: 成功={success_count}, 失败={total - success_count}")
+        logger.info(f"✓ 正文补全完成: 成功={success_count}, 未含正文={total - success_count}")
         return enriched
 
-    def _fetch_activity_detail(self, page, activity: Activity, bypass_api: bool = False) -> tuple[Optional[Activity], Optional[int]]:
+    def _fetch_activity_detail(self, page, activity: Activity) -> Optional[Activity]:
+        """读取详情接口。非 200、验证或异常响应会停止整次抓取，不改走页面。"""
+        position = {
+            "scraper": "user",
+            "interface": "browser-api",
+            "content_type": activity.type,
+            "item_id": activity.id,
+            "target_id": activity.target_id,
+            "page": self.position.get("page", 0),
+            "offset": self.position.get("offset", 0),
+        }
         if activity.type == "answer":
-            if bypass_api:
-                return self._fetch_answer_detail_from_page(page, activity), None
-            result = self._browser_fetch_json(
+            result = self.read_browser_json(
+                self._browser_fetch_json,
                 page,
                 f"/api/v4/answers/{activity.id}",
                 {
                     "include": "content,excerpt,voteup_count,comment_count,created_time,updated_time,question.title,question.id",
                 },
+                position,
             )
-            if not result or result["status"] != 200 or not result["data"]:
-                status = "无响应" if not result else f"status={result['status']}"
-                logger.warning(f"回答详情获取失败: id={activity.id}, {status}，尝试页面兜底")
-                return self._fetch_answer_detail_from_page(page, activity), (result or {}).get("status")
-            data = result["data"]
+            data = result.get("data") or {}
             question = data.get("question") or {}
             html = self._normalize_html(data.get("content"))
             text = self._html_to_text(html)
@@ -374,23 +396,19 @@ class UserScraper(BaseScraper):
                 upvote_count=int(data.get("voteup_count") or activity.upvote_count or 0),
                 comment_count=int(data.get("comment_count") or activity.comment_count or 0),
                 created_time=self._parse_timestamp(data.get("created_time")) or activity.created_time,
-            ), 200
+            )
 
         if activity.type == "article":
-            if bypass_api:
-                return self._fetch_article_detail_from_page(page, activity), None
-            result = self._browser_fetch_json(
+            result = self.read_browser_json(
+                self._browser_fetch_json,
                 page,
                 f"/api/v4/articles/{activity.id}",
                 {
                     "include": "title,content,excerpt,voteup_count,comment_count,created,updated",
                 },
+                position,
             )
-            if not result or result["status"] != 200 or not result["data"]:
-                status = "无响应" if not result else f"status={result['status']}"
-                logger.warning(f"文章详情获取失败: id={activity.id}, {status}，尝试页面兜底")
-                return self._fetch_article_detail_from_page(page, activity), (result or {}).get("status")
-            data = result["data"]
+            data = result.get("data") or {}
             html = self._normalize_html(data.get("content"))
             text = self._html_to_text(html)
             return Activity(
@@ -403,23 +421,19 @@ class UserScraper(BaseScraper):
                 upvote_count=int(data.get("voteup_count") or activity.upvote_count or 0),
                 comment_count=int(data.get("comment_count") or activity.comment_count or 0),
                 created_time=self._parse_timestamp(data.get("created")) or activity.created_time,
-            ), 200
+            )
 
         if activity.type == "pin":
-            if bypass_api:
-                return self._fetch_pin_detail_from_page(page, activity), None
-            result = self._browser_fetch_json(
+            result = self.read_browser_json(
+                self._browser_fetch_json,
                 page,
                 f"/api/v4/pins/{activity.id}",
                 {
                     "include": "content,content_html,excerpt,comment_count,like_count,created",
                 },
+                position,
             )
-            if not result or result["status"] != 200 or not result["data"]:
-                status = "无响应" if not result else f"status={result['status']}"
-                logger.warning(f"想法详情获取失败: id={activity.id}, {status}，尝试页面兜底")
-                return self._fetch_pin_detail_from_page(page, activity), (result or {}).get("status")
-            data = result["data"]
+            data = result.get("data") or {}
             html = self._normalize_html(data.get("content_html") or data.get("content"))
             html = self._append_pin_reference_html(html, data)
             text = self._html_to_text(html)
@@ -433,9 +447,9 @@ class UserScraper(BaseScraper):
                 upvote_count=int(data.get("like_count") or activity.upvote_count or 0),
                 comment_count=int(data.get("comment_count") or activity.comment_count or 0),
                 created_time=self._parse_timestamp(data.get("created")) or activity.created_time,
-            ), 200
+            )
 
-        return None, None
+        return None
 
     def _fetch_answer_detail_from_page(self, page, activity: Activity) -> Optional[Activity]:
         if not activity.target_id:
